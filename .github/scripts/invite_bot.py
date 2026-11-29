@@ -18,6 +18,9 @@ Anything that is merely unclear (a very short but real-sounding purpose) becomes
 A maintainer can put a bypass label on an issue ("Pass tomorrow", or just "pass") to wave it through: every
 check is skipped and the code is still created and mailed. Run the workflow by hand with the sweep input to
 apply that to issues that carried the label before the bot existed.
+
+Every verdict comment carries a fingerprint of the text it judged. Editing the form changes that fingerprint,
+so a corrected request is checked again; the bot may edit its own labels without re-triggering itself.
 """
 
 import hashlib
@@ -80,7 +83,8 @@ PURPOSE_HINTS = [
     "项目", "学习", "测试", "演示", "接口", "面板", "监控", "备份", "导航", "图床", "建站",
 ]
 
-BOT_MARKER = "<!-- freedns-invite-bot -->"
+BOT_MARKER_PREFIX = "<!-- freedns-invite-bot sha="
+BOT_MARKER = BOT_MARKER_PREFIX + "-->"
 
 # A maintainer can wave a request through by putting one of these labels on it: the checks are skipped, the
 # code is still created and mailed. Case, spaces, dashes and underscores do not matter.
@@ -154,6 +158,24 @@ def purpose_problem(purpose: str):
     return None, ""
 
 
+def body_hash(body: str) -> str:
+    """A short fingerprint of the form text: an edit changes it, a label does not."""
+    return hashlib.sha256((body or "").encode("utf-8")).hexdigest()[:12]
+
+
+def last_checked_hash(number: int) -> str:
+    """The fingerprint stored in the newest verdict comment, or "" when there is none yet."""
+    for comment in api("GET", "/repos/%s/issues/%s/comments?per_page=100" % (REPO, number))[1] or []:
+        text = comment.get("body") or ""
+        if "freedns-invite-bot" not in text:
+            continue
+        match = re.search(r"freedns-invite-bot sha=([0-9a-f]{6,40})", text)
+        if match:
+            return match.group(1)
+        return "old"   # a comment from before the hash existed
+    return ""
+
+
 def load_event_issue():
     """The issue of the event that started the run, or None when this is not an issue event."""
     if not EVENT or not os.path.exists(EVENT):
@@ -185,7 +207,7 @@ def list_bypass_issues():
     return out
 
 
-def process_issue(issue) -> int:
+def process_issue(issue, force: bool = False) -> int:
     number = int(issue.get("number") or 0)
     body = issue.get("body") or ""
     author = (issue.get("user") or {}).get("login", "")
@@ -200,19 +222,18 @@ def process_issue(issue) -> int:
     bypass = bool(labels & {b.replace("-", " ").replace("_", " ") for b in BYPASS_LABELS})
     print("labels: %s%s" % (", ".join(sorted(labels)) or "(none)", "  <-- PASS TOMORROW" if bypass else ""))
 
-    handled = False
-    for comment in api("GET", "/repos/%s/issues/%s/comments?per_page=100" % (REPO, number))[1] or []:
-        if BOT_MARKER in (comment.get("body") or ""):
-            handled = True
-            break
+    # "Already checked" now means "checked for this exact text". Editing the form changes the hash, so a
+    # corrected request is checked again instead of being ignored; a label change does not, so the bot cannot
+    # start a loop with itself by editing its own labels.
+    fingerprint = body_hash(body)
+    previous = last_checked_hash(number)
+    print("text hash: %s (last verdict: %s)%s" % (fingerprint, previous or "none", "  forced" if force else ""))
 
-    # Already handled and no bypass label: nothing to do. With the bypass label the operator asked for a
-    # second look, so the run continues - as long as it has not already been approved.
-    if handled and not bypass:
-        print("already handled")
-        return 0
-    if bypass and LABEL_OK.lower() in labels and handled:
-        print("already approved with the bypass label; nothing to do")
+    if not force and not bypass and previous == fingerprint:
+        if LABEL_OK.lower() in labels:
+            print("already approved for this text; nothing to do")
+        else:
+            print("this exact text was already checked; waiting for an edit")
         return 0
 
     problems = []       # hard errors -> issue-error
@@ -265,6 +286,7 @@ def process_issue(issue) -> int:
     # ---- 5. the two consent boxes
     lower = body.lower()
     if "i have read and accept the terms" not in lower or "i agree that the e-mail address" not in lower:
+        # the rendered body carries "- [X]" markers only for checked boxes
         checked = len(re.findall(r"-\s*\[[xX]\]", body))
         if checked < 2:
             problems.append("the terms / privacy boxes are not both ticked")
@@ -284,14 +306,14 @@ def process_issue(issue) -> int:
 
     if problems:
         label, title = LABEL_BAD, "The request needs fixing"
-        text = (BOT_MARKER + "\n" + "### This request cannot be accepted yet\n\n"
+        text = (BOT_MARKER_PREFIX + fingerprint + " -->\n" + "### This request cannot be accepted yet\n\n"
                 + "\n".join("- " + p for p in problems)
                 + "\n\nPlease edit the issue above (the pencil icon) and fix the points listed; "
                   "the check runs again on the edit.\n")
         print("rejected:", problems)
     elif questions:
         label, title = LABEL_HUMAN, "Waiting for a human"
-        text = (BOT_MARKER + "\n" + "### A human will look at this one\n\n"
+        text = (BOT_MARKER_PREFIX + fingerprint + " -->\n" + "### A human will look at this one\n\n"
                 + "\n".join("- " + q for q in questions)
                 + "\n\nThe automated checks passed, but the purpose is too thin to approve automatically. "
                   "No action is needed from you right now.\n")
@@ -300,20 +322,21 @@ def process_issue(issue) -> int:
         label, title = LABEL_OK, "Approved"
         result = call_registry(issue, author, email, purpose)
         if result.get("issued"):
-            text = (BOT_MARKER + "\n" + "### Approved" + (" (maintainer override)" if bypass else "") + "\n\n"
+            text = (BOT_MARKER_PREFIX + fingerprint + " -->\n" + "### Approved"
+                    + (" (maintainer override)" if bypass else "") + "\n\n"
                     + "A single-use invitation code was mailed to `" + email + "`.\n\n"
                     + "Use it at https://freedns.my/account/register.php - it works once, so do not post it "
                       "anywhere. If the message does not arrive within a few minutes, check the spam folder, "
                       "then reply here.\n")
             print("issued", result.get("masked"))
         elif result.get("ok"):
-            text = (BOT_MARKER + "\n" + "### Approved\n\n"
+            text = (BOT_MARKER_PREFIX + fingerprint + " -->\n" + "### Approved\n\n"
                     + "The checks passed, but no new code was created: "
                     + (result.get("reason") or "one was already sent to this address") + ".\n")
             print("approved, no new code:", result.get("reason"))
         else:
             label, title = LABEL_HUMAN, "Approved - code not sent"
-            text = (BOT_MARKER + "\n" + "### Checks passed, the code could not be sent\n\n"
+            text = (BOT_MARKER_PREFIX + fingerprint + " -->\n" + "### Checks passed, the code could not be sent\n\n"
                     + "`" + str(result.get("error") or "unknown error") + "`\n\n"
                       "A human will sort this out and mail the code by hand.\n")
             print("registry call failed:", result)
@@ -361,7 +384,7 @@ def main() -> int:
         print("sweep: %d issue(s) with a bypass label" % len(issues))
         for item in issues:
             try:
-                process_issue(item)
+                process_issue(item, force=True)
             except SystemExit:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -372,7 +395,22 @@ def main() -> int:
     if issue is None:
         print("no event payload")
         return 0
-    return process_issue(issue)
+
+    # A label change does not alter the text, so it is only worth acting on when the label is the bypass
+    # one - that is the operator asking for a decision either way.
+    action = ""
+    changed = ""
+    if EVENT and os.path.exists(EVENT):
+        with open(EVENT, encoding="utf-8") as fh:
+            action = str(json.load(fh).get("action") or "")
+        changed = str(issue.get("label", {}).get("name") if isinstance(issue.get("label"), dict) else "").strip().lower()
+    force = bool(
+        (action in ("labeled", "unlabeled")
+         and changed.replace("-", " ").replace("_", " ") in
+         {b.replace("-", " ").replace("_", " ") for b in BYPASS_LABELS})
+    )
+    print("event: %s%s" % (action or "?", " on label '" + changed + "'" if changed else ""))
+    return process_issue(issue, force=force)
 
 
 if __name__ == "__main__":
