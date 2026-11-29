@@ -14,6 +14,9 @@ Rules
   * both consent boxes are required
 Anything that is merely unclear (a very short but real-sounding purpose) becomes "needs-review" instead of
 "issue-error", so a human decides rather than the bot rejecting it.
+
+A maintainer can put the label "Pass tomorrow" on an issue to wave it through: every check is skipped and
+the code is still created and mailed.
 """
 
 import hashlib
@@ -70,13 +73,17 @@ FILLER = re.compile(r"^(?:a|an|the|test|testing|asdf+|qwer+|123+|abc+|none|n/?a|
 
 PURPOSE_HINTS = [
     "blog", "site", "website", "homepage", "server", "vps", "nas", "home lab", "homelab", "docker",
-    "record", "dns", "subdomain", "domain", "project", "portfolio", "portfolio", "learn", "study",
+    "record", "dns", "subdomain", "domain", "project", "portfolio", "learn", "study",
     "test", "demo", "api", "panel", "monitor", "uptime", "blogging", "docs", "wiki", "nextcloud",
     "博客", "个人网站", "网站", "站点", "服务器", "家庭", "内网", "解析", "记录", "子域", "域名",
     "项目", "学习", "测试", "演示", "接口", "面板", "监控", "备份", "导航", "图床", "建站",
 ]
 
 BOT_MARKER = "<!-- freedns-invite-bot -->"
+
+# A maintainer can wave a request through by putting this label on it: the checks are skipped, the code is
+# still created and mailed. Case and spaces do not matter ("pass tomorrow", "Pass-Tomorrow").
+BYPASS_LABELS = {"pass tomorrow", "pass-tomorrow", "pass_to_tomorrow"}
 
 
 def api(method: str, path: str, payload=None):
@@ -107,7 +114,7 @@ def section(body: str, heading_patterns) -> str:
         if any(re.search(p, line, re.I) for p in heading_patterns):
             out = []
             for follow in lines[idx + 1:]:
-                if follow.startswith("### ") or follow.startswith("###"):
+                if follow.startswith("###") or follow.startswith("### "):
                     break
                 out.append(follow)
             return "\n".join(out).strip()
@@ -163,11 +170,25 @@ def main() -> int:
 
     print("issue #%s by %s" % (number, author))
 
-    # the bot's own comment marks a handled issue: never run twice on the same one
+    labels = {(l.get("name") or "").strip().lower().replace("_", " ").replace("-", " ")
+              for l in (issue.get("labels") or [])}
+    bypass = bool(labels & {b.replace("-", " ").replace("_", " ") for b in BYPASS_LABELS})
+    print("labels: %s%s" % (", ".join(sorted(labels)) or "(none)", "  <-- PASS TOMORROW" if bypass else ""))
+
+    handled = False
     for comment in api("GET", "/repos/%s/issues/%s/comments?per_page=100" % (REPO, number))[1] or []:
         if BOT_MARKER in (comment.get("body") or ""):
-            print("already handled")
-            return 0
+            handled = True
+            break
+
+    # Already handled and no bypass label: nothing to do. With the bypass label the operator asked for a
+    # second look, so the run continues - as long as it has not already been approved.
+    if handled and not bypass:
+        print("already handled")
+        return 0
+    if bypass and LABEL_OK.lower() in labels and handled:
+        print("already approved with the bypass label; nothing to do")
+        return 0
 
     problems = []       # hard errors -> issue-error
     questions = []      # unclear -> needs-review
@@ -225,6 +246,18 @@ def main() -> int:
             problems.append("the terms / privacy boxes are not both ticked")
 
     # ---- decide
+    if bypass:
+        # A maintainer waved it through: keep whatever the checks said in the log, but approve anyway. The
+        # address is still required - there is nowhere to send the code without it.
+        if problems:
+            print("bypass label: ignoring", problems)
+        if not email:
+            problems = ["the e-mail address is missing, so there is nowhere to send the code"]
+            questions = []
+        else:
+            problems = []
+            questions = []
+
     if problems:
         label, title = LABEL_BAD, "The request needs fixing"
         text = (BOT_MARKER + "\n" + "### This request cannot be accepted yet\n\n"
@@ -243,7 +276,7 @@ def main() -> int:
         label, title = LABEL_OK, "Approved"
         result = call_registry(issue, author, email, purpose)
         if result.get("issued"):
-            text = (BOT_MARKER + "\n" + "### Approved\n\n"
+            text = (BOT_MARKER + "\n" + "### Approved" + (" (maintainer override)" if bypass else "") + "\n\n"
                     + "A single-use invitation code was mailed to `" + email + "`.\n\n"
                     + "Use it at https://freedns.my/account/register.php - it works once, so do not post it "
                       "anywhere. If the message does not arrive within a few minutes, check the spam folder, "
@@ -270,7 +303,6 @@ def main() -> int:
     api("POST", "/repos/%s/issues/%s/comments" % (REPO, number), {"body": text})
     api("PATCH", "/repos/%s/issues/%s" % (REPO, number), {"title": "[invite] " + title + " - " + author})
     return 0
-
 
 
 def call_registry(issue, author, email, purpose):
