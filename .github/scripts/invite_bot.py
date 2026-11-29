@@ -15,8 +15,9 @@ Rules
 Anything that is merely unclear (a very short but real-sounding purpose) becomes "needs-review" instead of
 "issue-error", so a human decides rather than the bot rejecting it.
 
-A maintainer can put the label "Pass tomorrow" on an issue to wave it through: every check is skipped and
-the code is still created and mailed.
+A maintainer can put a bypass label on an issue ("Pass tomorrow", or just "pass") to wave it through: every
+check is skipped and the code is still created and mailed. Run the workflow by hand with the sweep input to
+apply that to issues that carried the label before the bot existed.
 """
 
 import hashlib
@@ -81,9 +82,9 @@ PURPOSE_HINTS = [
 
 BOT_MARKER = "<!-- freedns-invite-bot -->"
 
-# A maintainer can wave a request through by putting this label on it: the checks are skipped, the code is
-# still created and mailed. Case and spaces do not matter ("pass tomorrow", "Pass-Tomorrow").
-BYPASS_LABELS = {"pass tomorrow", "pass-tomorrow", "pass_to_tomorrow"}
+# A maintainer can wave a request through by putting one of these labels on it: the checks are skipped, the
+# code is still created and mailed. Case, spaces, dashes and underscores do not matter.
+BYPASS_LABELS = {"pass", "passed", "pass tomorrow", "pass-tomorrow", "pass_to_tomorrow"}
 
 
 def api(method: str, path: str, payload=None):
@@ -114,7 +115,7 @@ def section(body: str, heading_patterns) -> str:
         if any(re.search(p, line, re.I) for p in heading_patterns):
             out = []
             for follow in lines[idx + 1:]:
-                if follow.startswith("###") or follow.startswith("### "):
+                if follow.startswith("###"):
                     break
                 out.append(follow)
             return "\n".join(out).strip()
@@ -153,14 +154,38 @@ def purpose_problem(purpose: str):
     return None, ""
 
 
-def main() -> int:
+def load_event_issue():
+    """The issue of the event that started the run, or None when this is not an issue event."""
     if not EVENT or not os.path.exists(EVENT):
-        print("no event payload")
-        return 0
+        return None
     with open(EVENT, encoding="utf-8") as fh:
         event = json.load(fh)
 
-    issue = event.get("issue") or {}
+    return event.get("issue") or None
+
+
+def list_bypass_issues():
+    """Every open issue that carries a bypass label - used by the manual sweep."""
+    out = []
+    page = 1
+    while page <= 10:
+        status, batch = api("GET", "/repos/%s/issues?state=open&per_page=100&page=%d" % (REPO, page))
+        if status != 200 or not isinstance(batch, list):
+            break
+        for item in batch:
+            if item.get("pull_request"):
+                continue
+            names = {(l.get("name") or "").strip().lower().replace("_", " ").replace("-", " ")
+                     for l in (item.get("labels") or [])}
+            if names & {b.replace("-", " ").replace("_", " ") for b in BYPASS_LABELS}:
+                out.append(item)
+        if len(batch) < 100:
+            break
+        page += 1
+    return out
+
+
+def process_issue(issue) -> int:
     number = int(issue.get("number") or 0)
     body = issue.get("body") or ""
     author = (issue.get("user") or {}).get("login", "")
@@ -240,7 +265,6 @@ def main() -> int:
     # ---- 5. the two consent boxes
     lower = body.lower()
     if "i have read and accept the terms" not in lower or "i agree that the e-mail address" not in lower:
-        # the rendered body carries "- [X]" markers only for checked boxes
         checked = len(re.findall(r"-\s*\[[xX]\]", body))
         if checked < 2:
             problems.append("the terms / privacy boxes are not both ticked")
@@ -329,6 +353,26 @@ def call_registry(issue, author, email, purpose):
     except Exception as exc:  # noqa: BLE001
         print("registry call failed: %r" % exc)
         return {"ok": False, "error": "registry unreachable"}
+
+
+def main() -> int:
+    if "--sweep" in sys.argv[1:]:
+        issues = list_bypass_issues()
+        print("sweep: %d issue(s) with a bypass label" % len(issues))
+        for item in issues:
+            try:
+                process_issue(item)
+            except SystemExit:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                print("issue #%s failed: %r" % (item.get("number"), exc))
+        return 0
+
+    issue = load_event_issue()
+    if issue is None:
+        print("no event payload")
+        return 0
+    return process_issue(issue)
 
 
 if __name__ == "__main__":
