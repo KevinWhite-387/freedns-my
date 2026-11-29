@@ -1,0 +1,32 @@
+name: Invitation bot
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: invite-bot-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # The script decides by itself whether the issue is an invitation request: it reads the form fields,
+      # so any issue without them is reported as "needs fixing" rather than crashing.
+      - name: Check the request
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FREEDNS_BOT_SECRET: ${{ secrets.FREEDNS_BOT_SECRET }}
+          FREEDNS_BOT_ENDPOINT: https://freedns.my/api/invite-bot.php
+        run: python .github/scripts/invite_bot.py
