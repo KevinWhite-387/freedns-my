@@ -2,7 +2,7 @@ name: Invitation bot
 
 on:
   issues:
-    types: [opened, edited, reopened]
+    types: [opened, edited, reopened, labeled, unlabeled]
 
 permissions:
   issues: write
