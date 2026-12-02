@@ -1,8 +1,18 @@
 # freedns.my
 
-A small, deliberately plain registry for free second-level names: visitors request a name, an operator
-reviews it, and the holder manages DNS records from a console. Plain PHP 8.2 and MySQL; no framework, no
-build step, no JavaScript on the public pages.
+[![organisation](https://img.shields.io/badge/organisation-freedns--my-blue)](https://github.com/freedns-my)
+
+A small, deliberately plain registry for free second-level names, run by the **[freedns-my](https://github.com/freedns-my)** organisation.
+
+| | |
+| --- | --- |
+| Live service | <https://freedns.my> |
+| Request a name | <https://freedns.my/request.php> |
+| Request an invitation | [open an issue](https://github.com/freedns-my/freedns/issues/new?template=invite-request.yml) |
+| Report abuse | <https://freedns.my/abuse.php> |
+
+Visitors request a name, it goes live immediately, and the holder manages DNS records from a console.
+Plain PHP 8.2 and MySQL; no framework, no build step, no JavaScript on the public pages.
 
 ## What is inside
 
@@ -14,6 +24,7 @@ build step, no JavaScript on the public pages.
 | Shared code | `inc/` (bootstrap, database, publishing, mail, invites, …) |
 | Schema and upgrades | `*.sql` (start with `schema.sql`, then the `upgrade-*.sql` you need) |
 | Other languages | `ja/`, `ko/`, `ms/`, `zh/`, `zh-hant/` (thin wrappers that force a language) |
+| Invitation bot | `.github/workflows/invite-bot.yml` + `.github/scripts/invite_bot.py` |
 
 ## Requirements
 
@@ -39,20 +50,3 @@ cp inc/config.sample.php inc/config.php
 php tools-create-admin.php            # or: INSERT INTO admins ... with a password_hash
 
 # 5. open the site
-```
-
-## Registration is by invitation
-
-Set `invite_required` to `1` (the default) and nobody can register without a code. Codes are created in
-**Admin → People → Invite codes**, mailed by hand, and spent on use. `docs/GITHUB-INVITE-FLOW.md`
-describes the GitHub issue → e-mail → account loop this deployment uses.
-
-## Notes on data
-
-Nothing in this repository is a live database. Operator settings (API keys, provider credentials, the
-e-mail account used for outbound mail) live in the `settings` table of your own installation, **not** in
-the code. Keep `inc/config.php` out of version control.
-
-## License
-
-MIT - see `LICENSE`.
